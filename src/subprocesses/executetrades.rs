@@ -4,35 +4,13 @@ use solana_tools::utils::*;
 // CREDIT CONSUMPTION:
 // get account balance (getBalance)--> 1 credit
 
-const DEVNET: &str= "https://devnet.helius-rpc.com/?api-key=";
-const MAINNET: &str= "https://mainnet.helius-rpc.com/?api-key=";
-const LOG_LEVEL: LevelFilter= LevelFilter::INFO;
-const SOL_MINT: &str= "So11111111111111111111111111111111111111111";
-
-#[derive(Debug, PartialEq)]
-enum InstanceStats {
-    X2gdLarge,
-    R6gLarge,
-}
-
-impl InstanceStats {
-    fn cost(&self, seconds: f64)-> String { // borrowed since 'cost' will consume the value
-        match self {
-            InstanceStats::X2gdLarge=> format!("{:.2}", (seconds/ 3600.0)* 0.0167),
-            InstanceStats::R6gLarge=> format!("{:.2}", (seconds/ 3600.0)* 0.1008)
-        }
-    
-    // add more stat operations here 
-
-    }
-}
 
 #[tokio::main]
-async fn main()-> Result<(), Box<dyn Error>> {
+async fn main()-> Result<()> {
     let api: &str= &var("HELIUS_API_KEY").expect("Couldn't find \"HELIUS_API_KEY\" in your environment");
     let project_id: &str= &var("HELIUS_PROJECT_ID").expect("Couldn't find \"HELIUS_PROJECT_ID\" in your environment");
     let rpc_client: RpcClient= RpcClient::new_with_commitment(
-                                            format!("{}{}", DEVNET, api), 
+                                            format!("{}{}", HELIUS_DEVNET, api), 
                                             CommitmentConfig::confirmed());
     let mut fee_wrt: Option<Writer<File>>= Some(create_writer("fees.csv")?);
     let mut unit_wrt: Option<Writer<File>>= Some(create_writer("units.csv")?);
@@ -55,10 +33,11 @@ async fn main()-> Result<(), Box<dyn Error>> {
     
     let dform: &[BorrowedFormatItem<'_>]= format_description!("[hour]:[minute]:[second]");
 
-    let format= format().compact().with_ansi(true).with_level(true)
-                                                        .with_timer(LocalTime::new(dform))
-                                                        .with_source_location(false)
-                                                        .with_line_number(false);
+    let format: format::Format<format::Compact, LocalTime<&[BorrowedFormatItem<'_>]>>
+                = format().compact().with_ansi(true).with_level(true)
+                                .with_timer(LocalTime::new(dform))
+                                .with_source_location(false)
+                                .with_line_number(false);
                                                         
     let fmt_layer: Layer<Registry, format::PrettyFields, 
                    format::Format<format::Compact, LocalTime<&[BorrowedFormatItem<'_>]>>, 
@@ -87,8 +66,14 @@ async fn main()-> Result<(), Box<dyn Error>> {
     //     master_keypair
     // };
 
+    let finish: Zoned= Zoned::now().checked_add(Duration::try_from_secs_f64(*ttime)?)?;
+    tokio_spawn(async move {pinger(finish.clone()).await}); // Zoned isn't Copy
+    while Zoned::now()< finish {
+        //...
+    }
+
     info!("The account balance in sol is: {}", balance);
-    
+
     
     debug!("Here is the time: {}", time);
     debug!("Here is the stop loss: {}", sl);
@@ -105,7 +90,8 @@ async fn main()-> Result<(), Box<dyn Error>> {
         info!("This AWS instance cost ${}", InstanceStats::R6gLarge.cost(elapsed))
     }
 
-    info!("You have used {} credits so far", query_credits(api, project_id).await);
+    info!("You have used {} credits so far (Note: the Helius dashboard does not update in real time, so if you run this
+           script for a short period of time, this number will be dated)", query_credits(api, project_id).await?);
 
     Ok(())
 
