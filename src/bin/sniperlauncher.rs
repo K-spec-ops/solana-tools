@@ -5,6 +5,9 @@ use solana_tools::utils::*;
 // cargo install --path /home/kabir/Dropbox/sniper-trader --force, IF you need to reinstall (new code, etc.)
 // unwrap_or_else has a 0 arg closure on Option<T>, since 'None' doesn't have an error value to pass to it...
 
+// TODO: need "sudo apt update && sudo apt install clang llvm pkg-config nettle-dev" for nettle and capnproto 
+// for sequoia in AWS instance setup
+
 const TARGET: &str= "execute-trades"; // could be used as the launcher for several scripts
 
 fn allowed_decimals(bound: f64)-> impl Fn(&str)-> Result<f64, String>+ Clone {
@@ -41,8 +44,10 @@ fn allowed_threads(s: &str)-> Result<usize, String> {
     let count: usize= available_parallelism().expect("Could not extract CPU count").get();
     if num<= count {
         Ok(num)
-    } else {
+    } else if num!= 0 {
         Err(format!("You specified {} workers, but your machine only has {} cores", num, count))
+    } else {
+        return Err("You cannot specify 0 workers...".into())
     }
 }
    // let count: usize= available_parallelism().map(|x| x.get())
@@ -66,6 +71,14 @@ fn get_user_input()-> String {
     trimnw(&userinp).to_string()
 }
 
+fn get_sensitive_user_input(prompt: &str, file_path: Option<&str>)-> Result<String> {
+    let mut configy: ConfigBuilder= ConfigBuilder::new().password_feedback_mask('*');
+    if let Some(path)= file_path {configy.output_file_path(path);};
+    let password= prompt_password_with_config(prompt, configy.build())?;
+
+    Ok(password)
+}
+
 fn count_bytes(s: String, num: usize)-> Result<String, String> {
     let decoded: Vec<u8>= decode(&s).into_vec()
                         .map_err(|_| "I couldn't convert the string into Base58.".to_string())?;
@@ -77,7 +90,7 @@ fn count_bytes(s: String, num: usize)-> Result<String, String> {
     }
 }
 
-async fn add_policies(config: &SdkConfig, role: &str, trust_policy: &str)-> Result<(), Box<dyn Error>> {
+async fn add_policies(config: &SdkConfig, role: &str, trust_policy: &str)-> Result<()> {
     let pass_role_policy: String= format!("{{\"Version\": \"2012-10-17\",
                                              \"Statement\": [{{
                                                     \"Effect\": \"Allow\",
@@ -100,69 +113,83 @@ async fn add_policies(config: &SdkConfig, role: &str, trust_policy: &str)-> Resu
 
     let role_obj: CreateRoleOutput=client.create_role().role_name(role).assume_role_policy_document(trust_policy)
                                                                           .send().await?;
-    println!("Created a role with the name {}", role_obj.role.expect("Could not extract role creation info").role_name); // verify
+    info!("Created a role with the name {}", role_obj.role.expect("Could not extract role creation info").role_name); // verify
 
     client.attach_role_policy().role_name(role)
                                .policy_arn("arn:aws:iam::aws:policy/AmazonS3FullAccess")
                                .send().await?;
-    println!("Attached the 'AmazonS3FullAccess' policy to the role {}", role);
+    info!("Attached the 'AmazonS3FullAccess' policy to the role {}", role);
 
     client.attach_role_policy().role_name(role)
                                .policy_arn("arn:aws:iam::aws:policy/IAMFullAccess")
                                .send().await?;
-    println!("Attached the 'IAMFullAccess' policy to the role {}", role);
+    info!("Attached the 'IAMFullAccess' policy to the role {}", role);
 
     client.attach_role_policy().role_name(role)
                                .policy_arn("arn:aws:iam::aws:policy/AmazonEC2FullAccess")
                                .send().await?;
-    println!("Attached the 'AmazonEC2FullAccess' policy to the role {}", role);
+    info!("Attached the 'AmazonEC2FullAccess' policy to the role {}", role);
 
     client.attach_role_policy().role_name(role)
                                .policy_arn("arn:aws:iam::aws:policy/AmazonSSMFullAccess")
                                .send().await?;
-    println!("Attached the 'AmazonSSMFullAccess' policy to the role {}", role);
+    info!("Attached the 'AmazonSSMFullAccess' policy to the role {}", role);
 
     client.create_instance_profile().instance_profile_name(role).send().await?;
     client.add_role_to_instance_profile().instance_profile_name(role).role_name(role).send().await?;
 
-    print!("Waiting for IAM privileges to propagate...");
+    info!("Waiting for IAM privileges to propagate...");
     sleep(Duration::from_secs(10)).await;
     Ok(())
 
 }
 
-#[tokio::main]
-async fn create_instance(imageid: &str, instancetype: InstanceType, 
-                            a: &Args, token_vec: &Vec<String>)-> Result<(), Box<dyn Error>> { // Use Box<...> when the function can return mutliple error types
+async fn shared_cloud_setup(config: &SdkConfig)-> Result<()> {
+    let api: String= var("HELIUS_API_KEY")?;
+    let project_id: String= var("HELIUS_PROJECT_ID")?;
+    add_policies(config, ROLE, TRUST_POLICY).await?;
+    let ssm: ssm_Client= ssm_Client::new(config);
+    ssm.put_parameter().name("Helius-API-key").value(api).overwrite(true).r#type(ParameterType::SecureString).send().await?;
+    ssm.put_parameter().name("Helius-Project-ID").value(project_id).overwrite(true).r#type(ParameterType::SecureString).send().await?;
+    Ok(())
+}
+
+//#[tokio::main]
+async fn create_instance(imageid: &str, instancetype: InstanceType, keyp: &Keypair, 
+                            a: &Args, token_vec: &Vec<String>, config: &SdkConfig)-> Result<()> { // Use Box<...> when the function can return mutliple error types
+    // let api: &str= &var("HELIUS_API_KEY").expect("Couldn't find \"HELIUS_API_KEY\" in your environment");
+    // let project_id: &str= &var("HELIUS_PROJECT_ID").expect("Couldn't find \"HELIUS_PROJECT_ID\" in your environment");
     let placement: Placement= Placement::builder().availability_zone("us-east-1a").build();
-    let config: SdkConfig= load_defaults(BehaviorVersion::latest()).await;
-    let role: &str= "sniper-trader-EC2";
-    let trust_policy: &str= "{\"Version\": \"2012-10-17\",
-                              \"Statement\": [{
-                                    \"Effect\": \"Allow\",
-                                    \"Principal\": {\"Service\": \"ec2.amazonaws.com\"},
-                                    \"Action\": \"sts:AssumeRole\"}]}";
 
     match sts_Client::new(&config).get_caller_identity().send().await {
-        Ok(x)=> {println!("AWS credentials successfully validated!\n   User ID: {}\n   Account ID: {}\n   ARN: {}", 
+        Ok(x)=> {info!("AWS credentials successfully validated!\n   User ID: {}\n   Account ID: {}\n   ARN: {}", 
                                     x.user_id.as_ref().unwrap(), x.account.unwrap(), x.arn.as_ref().unwrap());
                                     x.arn.unwrap()},
         Err(_)=> panic!("Could not validate AWS credentials. Please check that they are in your environment")
     }; // println! consumes owned strings
 
-    add_policies(&config, role, trust_policy).await?;
+    // add_policies(&config, role, trust_policy).await?;
 
-    let client: Client= Client::new(&config);
-    let mut argstr: String= format!("sniper-trader -e {} -t {} -w {}", a.tot, a.time, a.num);
-    if a.sl.is_some() || a.tp.is_some() {
-        let _= write!(&mut argstr, " -s {} -p {}", a.sl.unwrap(), a.tp.unwrap());
-    }
+    // add new stuff here 
+    let ssm: ssm_Client= ssm_Client::new(config);
+    let client: Client= Client::new(config);
+
+    let key_param: String= format!("/sniper-trader/key-{}", Uuid::new_v4());
+    let key_json: String= format!("[{}]", keyp.to_bytes().iter().map(|x| x.to_string()).collect::<Vec<String>>().join(","));
+    // ssm.put_parameter().name("Helius-API-key").value(api).overwrite(true).r#type(ParameterType::SecureString).send().await?;
+    // ssm.put_parameter().name("Helius-Project-ID").value(project_id).overwrite(true).r#type(ParameterType::SecureString).send().await?;
+
+    let mut argstr: String= format!("sniper-trader -e {} -t {} -a {} -w 1 -k /root/key.json", a.tot, a.time, a.am);
+    // if a.sl.is_some() || a.tp.is_some() {
+    //     let _= write!(&mut argstr, " -s {} -p {}", a.sl.unwrap(), a.tp.unwrap());
+    // }
+    write!(&mut argstr, " -s {} -p {}", a.sl, a.tp)?;
     if a.lg {argstr.push_str(" -l")}; 
     
     let mut s3_line_1= String::new();
     let mut s3_line_2: String= String::new();
     if !token_vec.is_empty() && token_vec.first().unwrap()!= "None" {
-        let s3: s3_Client= s3_Client::new(&config);
+        let s3: s3_Client= s3_Client::new(config);
         let pathstr: &str= "tokens.lst";
         let bucket: String= format!("snipertrader-tokens-{}", Uuid::new_v4().to_string());
         s3.create_bucket().bucket(&bucket).send().await?;
@@ -172,15 +199,23 @@ async fn create_instance(imageid: &str, instancetype: InstanceType,
                                        .body(ByteStream::from((token_vec.join("\n")+ "\n").into_bytes()))
                                        .send().await?;
         let expiry: String= putobj.expiration.unwrap_or_else(|| "None".into());
-        println!("Adding '{}' to S3...\n   Expiration date: {}", pathstr, expiry);
+        info!("Adding '{}' to S3...\n   Expiration date: {}", pathstr, expiry);
         argstr.push_str(" -f /root/copy.lst");
         write!(&mut s3_line_1, "aws s3 cp s3://{}/{} /root/copy.lst\n", bucket, pathstr)?; 
         write!(&mut s3_line_2, "aws s3 rb s3://{} --force\n", bucket)?;
     } // use write! to change EXISTING mut strings that need formatting/aren't static, otherwise for EXISTING strings use push_str for performance
     // add '&' to things that aren't Option<T> since they don't have Copy. If you don't add &, it will compile BUT you won't be able to use it 
 
+    // put after s3 block so if the block errors, then the keypair isn't stuck in SSM without code to remove it, the other ssm params are shared 
+    ssm.put_parameter().name(&key_param).value(key_json).r#type(ParameterType::SecureString).send().await?; 
+    let key_lines: String= format!("aws ssm get-parameter --region us-east-1 --name {p} --with-decryption --query Parameter.Value --output text > /root/key.json\n\
+                                    chmod 600 /root/key.json\n\
+                                    aws ssm delete-parameter --region us-east-1 --name {p}\n", p= key_param);
     let userdata: String= format!("#!/bin/bash\n\
                                    export HOME=/root\n\
+                                   export HELIUS_API_KEY=$(aws ssm get-parameter --region us-east-1 --name Helius-API-key --with-decryption --query Parameter.Value --output text)\n\
+                                   export HELIUS_PROJECT_ID=$(aws ssm get-parameter --region us-east-1 --name Helius-Project-ID --with-decryption --query Parameter.Value --output text)\n\
+                                   {}\
                                    sudo dnf install git gcc -y\n\
                                    {}\
                                    curl --proto '=https' --tlsv1.2 https://sh.rustup.rs -sSf | sh -s -- -y\n\
@@ -189,14 +224,19 @@ async fn create_instance(imageid: &str, instancetype: InstanceType,
                                    cd solana-tools\n\
                                    cargo install --path .\n\
                                    {}\n\
-                                   {}", s3_line_1, argstr, s3_line_2); // shutdown now
-    let info: RunInstancesOutput= client.run_instances().image_id(imageid)
+                                   shred -u /root/key.json\n\
+                                   {}", key_lines, s3_line_1, argstr, s3_line_2); // shutdown now
+    let info: RunInstancesOutput= match client.run_instances().image_id(imageid)
                           .max_count(1)
                           .min_count(1)
                           .placement(placement)
                           .instance_initiated_shutdown_behavior(ShutdownBehavior::Terminate)
                           .instance_type(instancetype)
-                          .user_data(STANDARD.encode(userdata)).send().await?; // '?' here since the default aws errors are prob better than my own
+                          .iam_instance_profile(IamInstanceProfileSpecification::builder().name(ROLE).build())
+                          .user_data(STANDARD.encode(userdata)).send().await {Ok(x)=> x,
+                                                                                           Err(e)=> 
+                                                                                           {let _= ssm.delete_parameter().set_name(Some(key_param)).send().await; 
+                                                                                            panic!("Unable to create instance due to error: {}. Removed keypair from SSM", e)}};
 
     let instance: &Instance= info.instances.as_ref().expect("Could not extract instance details").first().expect("No instance returned");                      
     let instanceid: &String= instance.instance_id.as_ref().unwrap_or_else(|| panic!("Could not extract instance id"));
@@ -204,7 +244,7 @@ async fn create_instance(imageid: &str, instancetype: InstanceType,
     client.wait_until_instance_running().instance_ids(instanceid)
                                         .wait(Duration::from_mins(3)).await?; // remember, '?' automates error handling here
     let current: DescribeInstancesOutput= client.describe_instances().instance_ids(instanceid).send().await?; 
-    println!("AWS instance partitioned.\n   Reservation ID: {}\n   Architecture: {}\n   State: {}\n   Platform: {}\n   Instance Type: {}\n   Availability Zone: {} 
+    info!("AWS instance partitioned.\n   Reservation ID: {}\n   Architecture: {}\n   State: {}\n   Platform: {}\n   Instance Type: {}\n   Availability Zone: {} 
                 ", info.reservation_id.as_deref().unwrap_or_else(|| "None"), 
                    &instance.architecture.as_ref().map(|x| x.as_str()).unwrap_or_else(|| "None"),
                    match current.reservations.as_deref().unwrap_or_default().iter()
@@ -224,11 +264,11 @@ async fn create_instance(imageid: &str, instancetype: InstanceType,
 
 }
 
-fn launcher(index: usize, a: &Args, token_vec: &Vec<String>, secret_vec: &Arc<String>, ttime: f64)-> () { // consider using enum here...
+async fn launcher(index: usize, a: &Args, token_vec: &Vec<String>, keyp: &Keypair, ttime: f64, config: &SdkConfig)-> () { // consider using enum here...
     if a.ec {
         let ami: &str= "ami-0eb45f74aa8a20238"; // Amazon Linux 2023 kernel-6.18 AMIA, until June 2029 (Arm64)
         let instance: InstanceType= InstanceType::R6gLarge; // Use 'X2gdLarge' once you get vCPU access
-        create_instance(ami, instance, a, token_vec).unwrap()
+        create_instance(ami, instance, keyp, a, token_vec, config).await.unwrap()
     } else {
         let log_path: PathBuf= if a.num>1 || a.lg {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -241,20 +281,25 @@ fn launcher(index: usize, a: &Args, token_vec: &Vec<String>, secret_vec: &Arc<St
         //                 .expect("Couldn't extract current .exe path")
         //                 .parent().expect("Couldn't get parent dir from .exe path")
         //                 .join("execute-trades");
-        let sl: String= a.sl.as_ref().unwrap().to_string();
-        let tp: String= a.tp.as_ref().unwrap().to_string();
-        let child= Command::new(trade_path.as_path()) // '&' is for borrowing
-                                    .args([&a.time.to_string(), &sl, &tp, &a.ec.to_string(), &a.num.to_string()])
+        let sl: String= a.sl.to_string();
+        let tp: String= a.tp.to_string();
+        let mut child= Command::new(trade_path.as_path()) // '&' is for borrowing
+                                    .args([&a.time.to_string(), &sl, &tp, &a.ec.to_string(), &a.num.to_string(), &a.am.to_string()])
                                     .arg(index.to_string())
                                     .arg(log_path)
-                                    .arg(secret_vec.as_ref())
                                     .args(token_vec)
                                     .arg(ttime.to_string())
                                     .stdin(Stdio::piped())
                                     .stdout(Stdio::inherit())
                                     .spawn()
                                     .expect("Failed to execute child");
-        child.wait_with_output().expect("Failed to wait on child");
+        child.stdin.take().expect("No stdin").write_all(keyp.to_base58_string().as_bytes())
+                                                                            .expect("Could not send the key"); 
+        // don't add the keyp base_58 string as an "arg" since it shows up on the cmd line  
+        let status: ExitStatus= child.wait_with_output().expect("Failed to wait on child").status;
+        match status.success() {true=> info!("Successfully created child process!"),
+                                false=> panic!("Failed to create child process with code {} (00 means a code could not be found). Exiting...", 
+                                    status.code().unwrap_or_else(|| 00))}
     }
 }
 
@@ -280,6 +325,11 @@ fn launcher(index: usize, a: &Args, token_vec: &Vec<String>, secret_vec: &Arc<St
         )]
 struct Args {
     // f64::MAX
+
+    #[arg(short= 'a', long= "amount", default_value_t= 0.3, value_parser= allowed_decimals(f64::MAX))]
+    /// The amount in SOL you want to trade as a float (e.g. 1.3 or 0.9)
+    am: f64,
+
     #[arg(short= 'e', long= "total", default_value= "30m", value_parser= allowed_times)] 
     /// Number of minutes (if you append an "m") or hours (if you use "h") to run the bot (e.g. 15m or 24h)
     tot: String,
@@ -293,12 +343,12 @@ struct Args {
     key: Option<PathBuf>,
 
     /// Stop-loss in decimal percentage
-    #[arg(short= 's', long= "stop", requires= "tp", value_parser= allowed_decimals(1.0))]
-    sl: Option<f64>,
+    #[arg(short= 's', long= "stop", requires= "tp", default_value_t= 0.25, value_parser= allowed_decimals(1.0))]
+    sl: f64,
 
     /// Take-profit in decimal percentage
-    #[arg(short= 'p', long= "profit", requires= "sl")]
-    tp: Option<f64>,
+    #[arg(short= 'p', long= "profit", default_value_t= 0.4, requires= "sl")]
+    tp: f64,
 
     /// Attach .lst file of token addresses to trade
     #[arg(short= 'f', long= "file", value_parser= allowed_files("lst"))]
@@ -319,9 +369,12 @@ struct Args {
     
 }
 
-fn main() {
+#[tokio::main]
+async fn main()-> Result<()> {
     // env_logger::Builder::new()
     //        .filter_level(Warn).init();
+    create_logger(None)?;
+    let config: SdkConfig= load_defaults(BehaviorVersion::latest()).await;
     let args: Arc<Args>= Arc::new(Args::parse()); 
     let tot_num: f64= args.tot[0..args.tot.len()-1].parse::<f64>().unwrap();
     let tot_time: f64= if args.tot.ends_with('m') {tot_num* 60.0} else {tot_num* 3600.0};
@@ -356,17 +409,17 @@ fn main() {
                         unwrap_or_else(|_| panic!("Unable to read {}", path.to_string_lossy())).lines() {
                                             match count_bytes(trimnw(line).to_string(), 32) {
                                                 Ok(line)=> result.push(line),
-                                                Err(msg)=> println!("{}: {} I'm not going to add it ({})", "WARNING".yellow(), msg, line)
+                                                Err(msg)=> info!("{}: {} I'm not going to add it ({})", "WARNING".yellow(), msg, line)
                                             }
                                         }
             Arc::new(result)          
         };
     
-    let secret_key: Arc<String>= if args.key.is_none() {
+    let secret_key: String= if args.key.is_none() {
         println!("I see you haven't attached a keypair .json file. Please write your secret key in Base58 below.");
         loop {
-            match count_bytes(get_user_input(), 64) {
-                Ok(add)=> break Arc::new(add),
+            match count_bytes(get_sensitive_user_input("", None)?, 64) {
+                Ok(add)=> break add,
                 Err(msg)=> {
                     println!("{msg} Solana addresses are fixed to be 32 bytes long. Please try again.");
                     continue
@@ -382,15 +435,80 @@ fn main() {
             if bytes.len() != 64 {
                 panic!("Expected a 64-byte keypair, got {} bytes from {}", bytes.len(), path.to_string_lossy());
             }
-            Arc::new(encode(&bytes).into_string())
+            encode(&bytes).into_string()
         };
 
     // println!("This is token: {:?}", token_res);
-    let handles: Vec<_>= (1..=args.num).map(|i: usize| {let args: Arc<Args>= Arc::clone(&args);
-    let token_res_clone: Arc<Vec<String>>= Arc::clone(&token_res);
-    let secret_key_clone: Arc<String>= Arc::clone(&secret_key);
-    spawn(move || {println!("Starting worker {i}...");
-                   launcher(i, &args, &token_res_clone, &secret_key_clone, tot_time)})}).collect();
+    let api: &str= &var("HELIUS_API_KEY").expect("Couldn't find \"HELIUS_API_KEY\" in your environment");
+    let rpc_client: RpcClient= RpcClient::new_with_commitment(
+                                            format!("{}/?api-key={}", HELIUS_MAINNET, api), 
+                                            CommitmentConfig::confirmed());
+    let master_keypair: Keypair= Keypair::from_base58_string(&secret_key);
+    let mastpub: Address= master_keypair.pubkey();
+    let mast_data: WalletAccountDataStruct= get_wall_acc_with_handling(mastpub, &rpc_client).await?;
+    let mut keypairs: Vec<Keypair>= Vec::new();
+    let mut sweep_keys: Vec<Keypair>= Vec::new();
+    // let mut keypair_data: Vec<WalletAccountDataStruct>= Vec::new();
+    let lamports: u64= mast_data.lamports;
+    info!("You have lamports of: {}", lamports);
+    let trade_lamps: u64= (args.am* LAMPORTS) as u64;
+    if trade_lamps> lamports {panic!("The amount being traded is more than the total balance of the account")};
+    if args.ec {shared_cloud_setup(&config).await?};
+    // let mut keypair: Keypair= Keypair::new_from_array([0; 32]); // dummies 
+    // let mut keypub: Address= Address::default();
+    // let mut key_wrt: Writer<File>= create_writer("keypairs.csv", false)?;
+    // let mut key_wrt: File= File::create_new("keypairs.txt")?; // consider using "OpenOptions" here
+    if args.num> 1 {
+        let acc_min: usize= rpc_client.get_minimum_balance_for_rent_exemption(mast_data.data.len()).await? as usize;
+        let total_offset: u64= (acc_min+ HEADROOM +(5000*args.num)) as u64; // 5000 lamport transfer base fee
+        let split: u64= lamports.checked_sub(total_offset as u64).map(|x| x/ (args.num as u64))
+                                .expect("Balance is too low to cover transfer base fees and rent exemption");
+        let min_for_split: u64= trade_lamps+ (HEADROOM as u64)+ HELIUS_SENDER_TIP;
+        if split< min_for_split {
+            return Err(anyhow!("Each wallet is being funded with {} lamports, but needs at least {}", split, min_for_split))
+        };
+        let cur_date: jiff_Display<'_>= Zoned::now().strftime("%-m-%-d-%Y-%H%M%S");
+        let key_wrt_name: String= format!("keypair-{}.txt", cur_date);
+        let prompt: String= format!("Please set a password for the {} file:", key_wrt_name);
+        let mut key_wrt: File= OpenOptions::new().create(true).append(true).open(&key_wrt_name)?;
+        let pswd: String= loop {
+            let p1: String= get_sensitive_user_input(&prompt, None)?;
+            let p2: String= get_sensitive_user_input("Please retype the password:", None)?;
+            if p1.is_empty() {println!("The password cannot be empty. Please try again."); continue}
+            if p1== p2 {break p1}
+            println!("The passwords do not match. Please try again.")};
+        let message: MsgGPG<'_>= Encryptor::with_passwords(MsgGPG::new(& mut key_wrt), Some(pswd)).build()?;
+        let mut w: MsgGPG<'_>= LiteralWriter::new(message).build()?;
+        info!("Each secret key will be written to \"{}\" in case of token transfer failure", key_wrt_name);
+        let new_keys: Vec<Keypair>= (1..=args.num).map(|_| Keypair::new()).collect();
+        for k in new_keys.iter() {
+            writeln!(&mut w, "{}", k.to_base58_string())?;
+        };
+        w.finalize()?;
+        key_wrt.sync_data()?; // ensure that data has been written to physical storage 
+        for k in new_keys {
+            token_transfer(&master_keypair, k.pubkey(), &rpc_client, split, None).await
+            .with_context(|| format!("Funded {} of {} wallets before failing. All {} keys are in the encrypted file \"{}\"",
+                                     keypairs.len(), args.num, args.num, key_wrt_name))?;
+            sweep_keys.push(Keypair::from_base58_string(&k.to_base58_string())); // Keypair isn't Clone
+            keypairs.push(k)
+        };
+    }
+    else {
+        let min_for_trade: u64= trade_lamps+ (HEADROOM as u64)+ HELIUS_SENDER_TIP;
+        if args.num== 1 && lamports< min_for_trade {
+            return Err(anyhow!("You have {} lamports, but need at least {}", lamports, min_for_trade))};
+        keypairs.push(master_keypair)
+    }
+    
+    let rt: tokio::runtime::Handle= tokio::runtime::Handle::current();
+    let handles: Vec<_>= keypairs.into_iter().enumerate().map(|(i, keypair)| {
+        let args: Arc<Args>= Arc::clone(&args);
+        let token_res_clone: Arc<Vec<String>>= Arc::clone(&token_res);
+        // let secret_key_clone: Arc<String>= Arc::clone(&secret_key);
+        let rt: Handle= rt.clone();
+        spawn(move || {info!("Starting worker {}...", i+ 1);
+                rt.block_on(launcher(i+ 1, &args, &token_res_clone, &keypair, tot_time, &config))})}).collect();
                                          
     for h in handles {
         h.join().expect("Worker thread ran into an issue"); // use expect() instead of unwrap_or_else() when you want to panic without needing to format 
@@ -399,7 +517,11 @@ fn main() {
        // println!("{pp}"); <-- to get last line from child
     };
 
-    println!("All threads are finished!")
+    info!("All threads are finished!");
+
+    // TODO: Add logic to sweep money back into the main wallet after trading
+
+    Ok(())
 
 }
     

@@ -20,37 +20,55 @@ opt-level= 0
 debug= 0
 
 [dependencies]
+anchor-spl = "1.2.1"
 anyhow = "1.0.104"
 aws-config = "1.12.0"
 aws-sdk-ec2 = "1.261.0"
 aws-sdk-iam = "1.125.0"
 aws-sdk-s3 = "1.148.0"
+aws-sdk-ssm = "1.139.0"
 aws-sdk-sts = "1.116.0"
 base64 = "0.23.1"
-bincode = "3.0.0"
-borsh = "1.8.1"
+borsh = { version = "1.8.1", features = ["derive"] }
 bs58 = "0.5.1"
 clap= { version = "4.6.6", features = ["derive"] }
 colored = "3.1.1"
 csv = "1.4.0"
+futures-util = { version = "0.3.34", features = ["sink"] }
 http = "1.5.0"
 jiff = "0.2.37"
+mpsc = "0.3.0"
 num_cpus = "1.17.0"
 phf = { version = "0.14.0", features = ["macros"] }
 rand = "0.10.3"
 reqwest = { version = "0.13.5", features = ["json"] }
+rpassword = "7.5.5"
+rustls = "0.23.46"
+sequoia-gpg-agent = "0.6.2"
+sequoia-openpgp = "2.4.2"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 serde_urlencoded = "0.7.1"
 simplelog = { version = "0.12.2", features = ["paris"] }
+solana-address = { version = "2.9.0", features = ["decode"] }
 solana-client = "4.3.0"
 solana-commitment-config = "3.1.1"
+solana-compute-budget-interface = "3.1.0"
+solana-instruction = "4.0.0"
 solana-sdk = "4.0.0"
+solana-signature = "3.6.0"
+solana-system-interface = "3.3.0"
 solana-transaction-status-client-types = "4.3.0"
 spl-associated-token-account-interface = "2.0.0"
+spl-token-2022-interface = "3.1.2"
 spl-token-interface = "3.0.0"
 terminal_hyperlink = "0.1.0"
 time = { version = "0.3.55", features = ["formatting", "macros", "local-offset"] }
 tokio = { version = "1.53.1", features = ["full"] }
-tracing = "0.1.44"
+tokio-tungstenite = { version = "0.30.0", features = ["connect", "native-tls", "rustls-tls-webpki-roots"] }
+tracing = { version = "0.1.44", features = ["attributes"] }
 tracing-subscriber = { version = "0.3.23", features = ["local-time", "time", "std", "ansi"] }
+tungstenite = "0.30.0"
 uuid = { version = "1.26.1", features = ["v4"] }
+webpki-roots = "1.0.12"
+wincode = "0.6.3"
